@@ -133,6 +133,25 @@ def test_id_fallback_for_empty_name_in_list():
     assert table["2"] == "2"
 
 
+def test_missing_agent_uses_historical_name_or_original_id():
+    import json
+    from pathlib import Path
+    from export_aspro import transform
+
+    config = json.loads((Path(__file__).resolve().parents[1] / "reports.json").read_text())
+    column = next(c for r in config["reports"] for c in r["columns"] if c["header"] == "Агент")
+
+    class Client:
+        def get(self, path):
+            raise ApiApplicationError("Record not found")
+
+    accounts = LookupTable({"1": "Live name"}, Client(), config["lookups"]["accounts"])
+    accounts.fallback_labels = {"1": "Old name", "2": "Historical name"}
+    for identifier, expected in [(1, "Live name"), (2, "Historical name"), (3, "3")]:
+        record = {"customfields": [{"id": 1, "value": identifier}]}
+        assert transform(record, column, {"accounts": accounts}) == expected
+
+
 def test_email_list_cleanup_preserves_readable_original_values():
     from export_aspro import join_labels
     spec = {'separator': ', ', 'unique': True, 'clean_email_list': True}

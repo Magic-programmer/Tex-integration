@@ -278,7 +278,7 @@ class LookupTable(dict):
 
     def _original_id(self, identifier):
         self[identifier] = identifier
-        log.warning("Related user name unavailable; original ID retained (value omitted)")
+        log.warning("Related record name unavailable; original ID retained (value omitted)")
         return identifier
 
 def fsync_directory(path):

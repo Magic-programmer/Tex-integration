@@ -5,7 +5,7 @@
   "lookups": {
     "users": {"path": "core/user/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "core/user/get/{id}", "unavailable_label": "id"},
     "categories": {"path": "crm/account_category/list", "label": "name", "params": {"order_by[asc][]": "id"}},
-    "accounts": {"path": "crm/account/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "crm/account/get/{id}"},
+    "accounts": {"path": "crm/account/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "crm/account/get/{id}", "unavailable_label": "id"},
     "stages": {"path": "crm/pipeline_stage/list", "label": "name", "params": {"order_by[asc][]": "id"}},
     "sources": {"path": "crm/source/list", "label": "name", "params": {"order_by[asc][]": "id"}},
     "pipelines": {"path": "crm/pipeline/list", "label": "name", "params": {"order_by[asc][]": "id"}},

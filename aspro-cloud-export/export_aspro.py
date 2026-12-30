@@ -298,6 +298,8 @@ class LookupTable(dict):
         self.fallback_labels = {}
         self.unresolved = set()
         self.historical_ids = set()
+        self.live_account_labels = {}
+        self.reused = 0
 
     def __getitem__(self, identifier):
         value = self.get(identifier)
@@ -306,6 +308,10 @@ class LookupTable(dict):
             return self.get(identifier, "")
         if value is not None and str(value).strip():
             return value
+        if identifier in self.live_account_labels:
+            self.reused += 1
+            self[identifier] = self.live_account_labels[identifier]
+            return self[identifier]
         path = self.spec.get("get_path")
         if path:
             try:
@@ -706,6 +712,18 @@ def run(config, reports, output, client):
                 lookups[name].fallback_labels.update(supplemental)
         if name not in shared:
             log.info("Lookup %s loaded: %d records", name, len(table))
+    # Deals can reference account cards excluded by the company filter.
+    # Only reuse live labels from the same API resource, before any lookups
+    # have populated the cache with historical values or fallback IDs.
+    if "companies" in needed and "accounts" in needed:
+        companies = lookups["companies"]
+        accounts = lookups["accounts"]
+        if (companies.spec["path"] == accounts.spec["path"] and
+                companies.spec["label"] == accounts.spec["label"]):
+            companies.live_account_labels = {
+                key: label for key, label in accounts.items()
+                if isinstance(label, str) and label.strip()
+            }
     snapshot = Snapshot(output)
     try:
         completed = []
@@ -740,8 +758,8 @@ def run(config, reports, output, client):
                 if key not in table.unresolved and key not in table.historical_ids
                 and isinstance(label, str) and label.strip()
             })
-            log.info("Lookup %s: %d historical, %d unresolved", name,
-                     len(table.historical_ids), len(table.unresolved))
+            log.info("Lookup %s: %d historical, %d unresolved, %d from full account list", name,
+                     len(table.historical_ids), len(table.unresolved), table.reused)
         write_private_json(snapshot.stage / ".labels.json", {"origin": origin, "tables": history})
         snapshot.commit(completed)
         log.info("Snapshot published locally")

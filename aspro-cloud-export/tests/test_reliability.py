@@ -104,3 +104,43 @@ def test_four_csvs_identical_with_and_without_report_reuse(tmp_path, monkeypatch
         name = report["filename"]
         assert (tmp_path / "new/current" / name).read_bytes() == (
             tmp_path / "baseline/current" / name).read_bytes()
+
+
+def test_company_outside_filter_uses_current_account_before_get(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = {"lookups": {
+        "accounts": {"path": "crm/account/list", "label": "name"},
+        "companies": {"path": "crm/account/list", "params": {"filter[type]": 1},
+                      "get_path": "crm/account/get/{id}", "label": "name"},
+    }}
+    reports = [{"name": "B", "filename": "B.csv", "path": "crm/lead/list",
+                "columns": [{"field": "company_id", "header": name, "transform": "lookup",
+                             "lookup": name} for name in config["lookups"]]}]
+
+    class Source:
+        name = "Current"
+        calls = 0
+
+        def records(self, path, params):
+            if path == "crm/lead/list":
+                return [{"company_id": 42}]
+            return [] if params or not self.name else [{"id": 42, "name": self.name}]
+
+        def get(self, path):
+            self.calls += 1
+            return {"id": 42, "name": self.name or "Direct"}
+
+    source = Source()
+    app.run(config, reports, tmp_path, source)
+    first = (tmp_path / "current/B.csv").read_bytes()
+    app.run(config, reports, tmp_path, source)
+    assert source.calls == 0
+    assert (tmp_path / "current/B.csv").read_bytes() == first
+    source.name = "Renamed"
+    app.run(config, reports, tmp_path, source)
+    assert source.calls == 0
+    assert "Renamed,Renamed" in (tmp_path / "current/B.csv").read_text()
+    source.name = ""
+    app.run(config, reports, tmp_path, source)
+    assert source.calls == 1
+    assert "Direct" in (tmp_path / "current/B.csv").read_text()

@@ -60,7 +60,7 @@ def transient_tls_eof(error):
 
 class ApiClient:
     def __init__(self, base_url, api_key, *, interval=1.1, attempts=4,
-                 session=None, sleep=time.sleep, clock=time.monotonic, stable_ids=False):
+                 session=None, sleep=time.sleep, clock=time.monotonic, stable_ids=False, keyset_paths=()):
         parsed = urlparse(base_url)
         if (parsed.scheme != "https" or not parsed.hostname or
                 parsed.username or parsed.password or parsed.query or parsed.fragment or
@@ -77,6 +77,7 @@ class ApiClient:
         self.sleep, self.clock = sleep, clock
         self.last_request = None
         self.stable_ids = stable_ids
+        self.keyset_paths = set(keyset_paths)
 
     def _wait(self):
         if self.last_request is not None:
@@ -152,7 +153,7 @@ class ApiClient:
 
     def records(self, path, params=None):
         params = dict(params or {})
-        if "page" in params or "limit" in params or "api_key" in params:
+        if any(key in params for key in ("page", "limit", "api_key", "cursor", "pagination")):
             raise ExportError("Pagination and authentication are managed by the client")
         upper_id = None
         mutable = {'crm/account/list', 'crm/lead/list', 'crm/emails/list',
@@ -175,6 +176,9 @@ class ApiClient:
                 raise ExportError("API ignored descending ID ordering")
             upper_id = ids[0] if ids else 0
             params['filter[id]'] = json.dumps({'type':'less', 'value':upper_id + 1})
+        if path in self.keyset_paths:
+            yield from self._keyset_records(path, params, upper_id)
+            return
         seen, expected, page = set(), None, 1
         while True:
             result = self.get(path, {**params, "page": page, "limit": 100})
@@ -212,6 +216,52 @@ class ApiClient:
             if len(seen) > expected or not items:
                 raise ExportError("Incomplete or inconsistent API pagination")
             page += 1
+
+    def _keyset_records(self, path, params, upper_id):
+        # Keyset mode supplies its own ordering and has no total count.
+        ordering = {key: value for key, value in params.items()
+                    if key.startswith(("order_by", "group_by"))}
+        if ordering and ordering != {"order_by[asc][]": "id"}:
+            raise ExportError("Unsupported ordering for keyset pagination")
+        params = {key: value for key, value in params.items() if key not in ordering}
+        params.update(pagination="keyset", limit=100)
+        seen_ids, seen_cursors = set(), set()
+        batch = 0
+        while True:
+            result = self.get(path, params)
+            items = result.get("items")
+            more = result.get("has_more")
+            if not isinstance(items, list) or type(more) is not bool:
+                raise ExportError("Invalid keyset pagination metadata")
+            if len(items) > 100:
+                raise ExportError("API exceeded requested page size")
+            if "count" in result and (type(result["count"]) is not int or
+                                      result["count"] != len(items)):
+                raise ExportError("Invalid keyset record count")
+            cursor = result.get("next_cursor")
+            if more:
+                if not items or not isinstance(cursor, str) or not cursor.strip():
+                    raise ExportError("Incomplete keyset pagination")
+                if cursor in seen_cursors:
+                    raise ExportError("Repeated keyset cursor")
+                seen_cursors.add(cursor)
+            for item in items:
+                if not isinstance(item, dict) or item.get("id") is None:
+                    raise ExportError("Record identifier is missing")
+                identifier = str(item["id"])
+                if upper_id is not None and (not identifier.isdigit() or int(identifier) > upper_id):
+                    raise ExportError("API ignored stable ID boundary")
+                if identifier in seen_ids:
+                    raise ExportError("Duplicate record across API pages")
+                seen_ids.add(identifier)
+                yield item
+            batch += 1
+            if batch == 1 or batch % 25 == 0 or not more:
+                log.info("API %s: %d records (keyset%s)", path, len(seen_ids),
+                         ", complete" if not more else "")
+            if not more:
+                return
+            params["cursor"] = cursor
 
 
 
@@ -503,6 +553,9 @@ def transform(record, column, lookups):
 
 
 def validate_config(config, selected):
+    paths = config.get("keyset_paths", [])
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+        raise ExportError("Invalid keyset paths configuration")
     reports = [r for r in config["reports"] if not selected or r["name"] in selected]
     if not reports or (selected and set(selected) != {r["name"] for r in reports}):
         raise ExportError("Unknown or empty report selection")
@@ -824,7 +877,8 @@ def main():
                 client = ApiClient(os.environ.get("ASPRO_BASE_URL", config.get("base_url", "")),
                                    api_key(),
                                    interval=float(os.environ.get("ASPRO_REQUEST_INTERVAL", "1.1")),
-                                   stable_ids=True)
+                                   stable_ids=True,
+                                   keyset_paths=config.get("keyset_paths", []))
                 try:
                     run(config, reports, output, client)
                 finally:

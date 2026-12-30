@@ -199,3 +199,77 @@ def test_customlist_uses_verified_standard_pagination():
     ])
     assert [r["id"] for r in api.records("customlists/lists/3/items")] == [1, 2]
     assert len(session.calls) == 2
+
+
+def keyset(items, more=False, cursor=None):
+    return Response(data={"response": {"items": items, "has_more": more,
+                                      "next_cursor": cursor, "count": len(items)}})
+
+
+def test_keyset_preserves_filters_and_fields_without_page_or_sort():
+    api, session, _ = client([keyset([{"id": 1}], True, "opaque-one"),
+                              keyset([{"id": 2}])])
+    api.keyset_paths = {"task/tasks/list"}
+    params = {"order_by[asc][]": "id", "filter[type]": "0", "fields": "id,name"}
+    assert list(api.records("task/tasks/list", params)) == [{"id": 1}, {"id": 2}]
+    assert params == {"order_by[asc][]": "id", "filter[type]": "0", "fields": "id,name"}
+    first = session.calls[0][1]["params"]
+    assert first["pagination"] == "keyset"
+    assert first["filter[type]"] == "0"
+    assert first["fields"] == "id,name"
+    assert "page" not in first and "order_by[asc][]" not in first
+    assert "cursor" not in first
+    assert session.calls[1][1]["params"] == {**first, "cursor": "opaque-one"}
+
+
+@pytest.mark.parametrize("responses", [
+    [Response(data={"response": {"items": []}})],
+    [Response(data={"response": {"items": [], "has_more": 0}})],
+    [keyset([], True, "next")],
+    [keyset([{"id": 1}], True)],
+    [keyset([{"id": 1}], True, "a"), keyset([{"id": 2}], True, "a")],
+    [keyset([{"id": 1}], True, "a"), keyset([{"id": 1}])],
+    [keyset([{}])],
+    [keyset([{"id": n} for n in range(101)])],
+])
+def test_keyset_invalid_or_incomplete_responses_fail(responses):
+    api, _, _ = client(responses)
+    api.keyset_paths = {"task/tasks/list"}
+    with pytest.raises(ExportError):
+        list(api.records("task/tasks/list"))
+
+
+def test_keyset_empty_terminal_response():
+    api, _, _ = client([keyset([])])
+    api.keyset_paths = {"task/tasks/list"}
+    assert list(api.records("task/tasks/list")) == []
+
+
+def test_keyset_retains_stable_id_boundary():
+    api, session, _ = client([page(1, [{"id": 2}, {"id": 1}], 2),
+                              keyset([{"id": 1}, {"id": 2}])])
+    api.stable_ids = True
+    api.keyset_paths = {"task/tasks/list"}
+    assert len(list(api.records("task/tasks/list", {"order_by[asc][]": "id"}))) == 2
+    import json
+    params = session.calls[1][1]["params"]
+    assert json.loads(params["filter[id]"]) == {"type": "less", "value": 3}
+    assert "page" not in params
+
+
+def test_keyset_rejects_records_above_stable_boundary():
+    api, _, _ = client([page(1, [{"id": 2}, {"id": 1}], 2), keyset([{"id": 3}])])
+    api.stable_ids = True
+    api.keyset_paths = {"task/tasks/list"}
+    with pytest.raises(ExportError, match="ignored stable ID"):
+        list(api.records("task/tasks/list", {"order_by[asc][]": "id"}))
+
+
+def test_keyset_can_read_beyond_50000_records():
+    responses = [keyset([{"id": batch * 100 + i} for i in range(100)],
+                        batch < 500, str(batch + 1)) for batch in range(501)]
+    api, session, _ = client(responses)
+    api.keyset_paths = {"task/tasks/list"}
+    assert len(list(api.records("task/tasks/list"))) == 50100
+    assert len(session.calls) == 501
+    assert all("page" not in call["params"] for _, call in session.calls)

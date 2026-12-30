@@ -1,5 +1,6 @@
 {
   "base_url": "https://gktex.aspro.cloud",
+  "keyset_paths": ["task/tasks/list", "crm/account/list", "crm/lead/list", "crm/emails/list"],
   "delivery": {"share": "//10.201.0.201/d", "directory": "Work/Руководство/Контролинг/CRM", "report_subdirectories": {"Контрагенты.csv": "Контрагенты", "Сделки.csv": "Сделки", "Задачи.csv": "Задачи", "База ГПУ.csv": "База ГПУ"}},
   "live_options": {"path": "customfields/fieldoptions/list", "params": {"order_by[asc][]": "id"}},
   "lookups": {

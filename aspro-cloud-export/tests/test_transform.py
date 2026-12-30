@@ -35,10 +35,8 @@ def test_decimal_and_money():
 def test_lookup_and_unknown_enum():
     assert apply(2, "lookup", lookup="users") == "Synthetic user"
     assert apply(0, "lookup", lookup="users") == ""
-    with pytest.raises(ExportError):
-        apply(3, "lookup", lookup="users")
-    with pytest.raises(ExportError):
-        apply(3, "enum", values={"1": "Synthetic state"})
+    assert apply(3, "lookup", lookup="users") == "3"
+    assert apply(3, "enum", values={"1": "Synthetic state"}) == "3"
 
 
 def test_custom_field_boolean():

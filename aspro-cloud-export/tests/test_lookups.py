@@ -176,3 +176,49 @@ def test_gpu_orders_use_live_projects_and_fetch_new_project_once():
     for _ in range(2):
         assert transform({'cf_14':'178'},column,{'projects':projects})=='Synthetic new order'
     assert client.calls==['st/projects/get/178']
+
+
+def test_all_configured_mappings_fall_back_to_original_value(caplog):
+    import json
+    from pathlib import Path
+    from export_aspro import transform
+
+    class Missing:
+        def get(self, path):
+            raise ApiApplicationError("unavailable")
+
+    config = json.loads((Path(__file__).resolve().parents[1] / "reports.json").read_text())
+    tables = {name: LookupTable({}, Missing(), spec) for name, spec in config["lookups"].items()}
+    unknown = "987654321"
+    for report in config["reports"]:
+        checked = 0
+        for column in report["columns"]:
+            if "lookup" not in column and "values" not in column:
+                continue
+            record = {"module": "st", "model": "project", "active": column.get("only_active", "1"), column["field"]: unknown}
+            if "custom_id" in column:
+                record[column["field"]] = [{"id": column["custom_id"], "value": unknown}]
+            expected = "" if column.get("lookup") == "emails" else unknown
+            assert transform(record, column, tables) == expected, column["header"]
+            checked += 1
+        assert checked > 0
+    assert caplog.records
+    assert unknown not in caplog.text
+
+
+def test_optional_dictionary_without_get_uses_history_then_id():
+    table = LookupTable({"1": "Live", "2": ""}, None, {"label": "name"})
+    table.fallback_labels = {"1": "Old", "2": "Historical", "3": " "}
+    assert [table[str(i)] for i in range(1, 5)] == ["Live", "Historical", "3", "4"]
+
+
+def test_module_denial_does_not_masquerade_as_missing_record():
+    from export_aspro import ApiModuleAccessError
+
+    class Denied:
+        def get(self, path):
+            raise ApiModuleAccessError("access denied")
+
+    table = LookupTable({}, Denied(), {"get_path": "crm/lead/get/{id}", "label": "name"})
+    with pytest.raises(ApiModuleAccessError):
+        table["2"]

@@ -293,41 +293,31 @@ class LookupTable(dict):
         self.fallback_labels = {}
 
     def __getitem__(self, identifier):
-        value = super().__getitem__(identifier)
-        if (value is None or value == "") and self.spec.get("unavailable_label") == "id":
-            if self.spec.get('get_path'):
-                return self.__missing__(identifier)
-            if identifier in self.fallback_labels:
-                return self._historical_label(identifier)
-            return self._original_id(identifier)
-        return value
-
-    def __missing__(self, identifier):
+        value = self.get(identifier)
+        if self.spec.get("many"):
+            # A missing email list must not turn into the account ID.
+            return self.get(identifier, "")
+        if value is not None and str(value).strip():
+            return value
         path = self.spec.get("get_path")
-        if not path:
-            if identifier in self.fallback_labels:
-                return self._historical_label(identifier)
-            raise KeyError(identifier)
-        try:
-            record = self.client.get(path.format(id=identifier))
-        except ApiApplicationError:
-            if identifier in self.fallback_labels:
-                return self._historical_label(identifier)
-            if self.spec.get("unavailable_label") != "id":
+        if path:
+            try:
+                record = self.client.get(path.format(id=identifier))
+            except ApiModuleAccessError:
                 raise
-            return self._original_id(identifier)
-        label = self.spec["label"]
-        if str(record.get("id")) != identifier or label not in record:
-            raise ExportError("Individual lookup returned an invalid related record")
-        value = record[label]
-        if value is None or value == "":
-            if identifier in self.fallback_labels:
-                return self._historical_label(identifier)
-            if self.spec.get("unavailable_label") == "id":
-                return self._original_id(identifier)
-            raise ExportError("Individual lookup label is unavailable")
-        self[identifier] = value
-        return value
+            except ApiApplicationError:
+                pass
+            else:
+                label = self.spec["label"]
+                if str(record.get("id")) != identifier or label not in record:
+                    raise ExportError("Individual lookup returned an invalid related record")
+                value = record[label]
+                if value is not None and str(value).strip():
+                    self[identifier] = value
+                    return value
+        if self.fallback_labels.get(identifier, "").strip():
+            return self._historical_label(identifier)
+        return self._original_id(identifier)
 
     def _historical_label(self, identifier):
         value = self.fallback_labels[identifier]
@@ -509,15 +499,18 @@ def transform(record, column, lookups):
         except KeyError:
             if column.get("empty_if_missing"):
                 return ""
-            raise ExportError("Missing related record for column: " + column["header"]) from None
+            log.warning("Missing reference in %s, original ID retained", column["header"])
     elif kind in ("enum", "reference_labels"):
         values = dict(column["values"])
         field_id = column.get('live_options_field_id')
         if field_id is not None:
-            values.update(lookups.get('field_options', {}).get(str(field_id), {}))
-        if str(value) not in values:
-            raise ExportError("Unknown enum value or reference ID for column: " + column["header"])
-        value = values[str(value)]
+            live = lookups.get("field_options", {}).get(str(field_id), {})
+            if live.get(str(value), "").strip():
+                values[str(value)] = live[str(value)]
+        if str(value) in values:
+            value = values[str(value)]
+        else:
+            log.warning("Unknown option in %s, original value retained", column["header"])
     elif kind in ("date", "datetime"):
         if value in ("0000-00-00", "0000-00-00 00:00:00"):
             return ""
@@ -634,21 +627,16 @@ def run(config, reports, output, client):
             for identifier, values in table.items():
                 table[identifier] = join_labels(values, spec)
         lookups[name] = LookupTable(table, client, spec)
-        user_labels = Path(os.environ.get("ASPRO_USER_LABELS_FILE", str(Path.home()/".config/aspro-export/user-labels.json")))
-        if name == "users" and user_labels.exists():
-            supplemental = json.loads(user_labels.read_text())
-            if not isinstance(supplemental, dict) or any(
-                    not str(k).isdigit() or not isinstance(v, str) or not v
-                    for k, v in supplemental.items()):
-                raise ExportError("Invalid supplemental user labels")
-            lookups[name].fallback_labels.update(supplemental)
-        account_labels = Path(os.environ.get("ASPRO_ACCOUNT_LABELS_FILE", str(Path.home()/".config/aspro-export/account-labels.json")))
-        if name == "accounts" and account_labels.exists():
-            supplemental = json.loads(account_labels.read_text())
-            if not isinstance(supplemental, dict) or any(
-                    not str(k).isdigit() or not isinstance(v, str) for k, v in supplemental.items()):
-                raise ExportError("Invalid supplemental account labels")
-            lookups[name].fallback_labels.update(supplemental)
+        if not spec.get("many"):
+            label_name = {"users": "user", "accounts": "account", "companies": "account"}.get(name, name)
+            default = Path.home() / ".config/aspro-export" / f"{label_name}-labels.json"
+            labels = Path(os.environ.get(f"ASPRO_{label_name.upper()}_LABELS_FILE", default))
+            if labels.exists():
+                supplemental = json.loads(labels.read_text(encoding="utf-8"))
+                if not isinstance(supplemental, dict) or any(
+                        not k.isdigit() or not isinstance(v, str) for k, v in supplemental.items()):
+                    raise ExportError("Invalid supplemental labels for " + name)
+                lookups[name].fallback_labels.update(supplemental)
         log.info("Lookup %s loaded: %d records", name, len(table))
     snapshot = Snapshot(output)
     try:

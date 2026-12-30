@@ -13,7 +13,7 @@
     "loss_reasons": {"path": "crm/loss_reason/list", "label": "name", "params": {"order_by[asc][]": "id"}},
     "projects": {"path": "st/projects/list", "label": "name", "get_path": "st/projects/get/{id}", "params": {"order_by[asc][]": "id"}},
     "emails": {"path": "crm/emails/list", "label": "email", "key": "account_id", "many": true, "separator": ", ", "params": {"order_by[asc][]": "id"}, "unique": true, "clean_email_list": true},
-    "companies": {"path": "crm/account/list", "label": "name", "params": {"order_by[asc][]": "id", "filter[type]": "1"}},
+    "companies": {"path": "crm/account/list", "get_path": "crm/account/get/{id}", "label": "name", "params": {"order_by[asc][]": "id", "filter[type]": "1"}},
     "leads": {"path": "crm/lead/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "crm/lead/get/{id}"}
   },
   "reports": [
@@ -48,7 +48,7 @@
         {"header": "Создана", "field": "created_date", "transform": "datetime"},
         {"header": "Бюджет", "field": "budget", "transform": "money"},
         {"header": "Этап сделки", "field": "pipeline_stage_id", "transform": "lookup", "lookup": "stages", "closed_labels": {"2": "Проиграна", "3": "Успешно закрыта", "4": "Приостановлена"}, "strip": true},
-        {"header": "Компания", "field": "company_id", "transform": "lookup", "lookup": "companies", "empty_if_missing": true, "blank_if_unpaired_quotes": true, "normalize_nbsp": true, "escape_apostrophe": true},
+        {"header": "Компания", "field": "company_id", "transform": "lookup", "lookup": "companies", "blank_if_unpaired_quotes": true, "normalize_nbsp": true, "escape_apostrophe": true},
         {"header": "Ответственный", "field": "assignee_id", "transform": "lookup", "lookup": "users"},
         {"header": "Источник сделки", "field": "source_id", "transform": "lookup", "lookup": "sources"},
         {"header": "Дата закрытия", "field": "closing_date", "transform": "date"},

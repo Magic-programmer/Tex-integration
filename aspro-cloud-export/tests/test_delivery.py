@@ -232,3 +232,12 @@ def test_smb_failure_exposes_status_but_never_raw_response(setup_delivery):
 def test_smb_command_injection_rejected(value):
     with pytest.raises(ExportError):
         smb_quote(value)
+
+
+def test_failed_rename_with_identical_destination_cleans_staging(setup_delivery):
+    delivery, fake, output, reports, _ = setup_delivery
+    delivery.deliver(output, reports)
+    original = fake.files.copy()
+    fake.fail_rename = True
+    delivery.deliver(output, reports)
+    assert fake.files == original

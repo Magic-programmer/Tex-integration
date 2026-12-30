@@ -119,7 +119,7 @@ class ApiClient:
                 if not transient_tls_eof(error):
                     raise ExportError("TLS connection failed; certificate verification remains enabled") from None
                 transient = True
-            except (requests.Timeout, requests.ConnectionError):
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
                 transient = True
             except requests.RequestException:
                 raise ExportError("HTTP request failed") from None
@@ -145,7 +145,10 @@ class ApiClient:
                         str(error.get("error_msg", "")).strip().lower().rstrip(".") ==
                         "apikey has not been granted to the module"):
                     raise ApiModuleAccessError("API key is not granted access to this module (code 22)")
-                raise ApiApplicationError("API returned an application error")
+                code = error.get("error_code") if isinstance(error, dict) else None
+                operation = path.split("/get/")[0]
+                detail = f" (code {code})" if type(code) is int else ""
+                raise ApiApplicationError(f"API returned an application error for {operation}{detail}")
             result = data.get("response")
             if not isinstance(result, dict):
                 raise ExportError("API response object is missing")
@@ -156,6 +159,7 @@ class ApiClient:
         if any(key in params for key in ("page", "limit", "api_key", "cursor", "pagination")):
             raise ExportError("Pagination and authentication are managed by the client")
         upper_id = None
+        total = None
         mutable = {'crm/account/list', 'crm/lead/list', 'crm/emails/list',
                    'task/tasks/list', 'customlists/lists/3/items'}
         if self.stable_ids and path in mutable:
@@ -177,7 +181,7 @@ class ApiClient:
             upper_id = ids[0] if ids else 0
             params['filter[id]'] = json.dumps({'type':'less', 'value':upper_id + 1})
         if path in self.keyset_paths:
-            yield from self._keyset_records(path, params, upper_id)
+            yield from self._keyset_records(path, params, upper_id, total)
             return
         seen, expected, page = set(), None, 1
         while True:
@@ -217,7 +221,7 @@ class ApiClient:
                 raise ExportError("Incomplete or inconsistent API pagination")
             page += 1
 
-    def _keyset_records(self, path, params, upper_id):
+    def _keyset_records(self, path, params, upper_id, expected):
         # Keyset mode supplies its own ordering and has no total count.
         ordering = {key: value for key, value in params.items()
                     if key.startswith(("order_by", "group_by"))}
@@ -255,6 +259,11 @@ class ApiClient:
                     raise ExportError("Duplicate record across API pages")
                 seen_ids.add(identifier)
                 yield item
+            # Only the initial boundary probe supplies a total in keyset mode.
+            if expected is not None and (len(seen_ids) > expected or
+                                         (not more and len(seen_ids) != expected)):
+                raise ExportError(f"Incomplete keyset export for {path}: "
+                                  f"expected {expected}, received {len(seen_ids)}")
             batch += 1
             if batch == 1 or batch % 25 == 0 or not more:
                 log.info("API %s: %d records (keyset%s)", path, len(seen_ids),
@@ -771,6 +780,7 @@ class SmbDelivery:
                 for (name, path, checksum, folder), (remote_name, _) in zip(files, staged):
                     try:
                         self.command('rename ' + self.remote(remote_name, folder) + ' ' + self.remote(name, folder) + ' -f', attempts=1)
+                        pending.discard((remote_name, folder))
                     except ExportError:
                         # A lost response can leave an already completed rename.
                         self.command('get ' + self.remote(name, folder) + ' ' + smb_quote(check))
@@ -779,7 +789,7 @@ class SmbDelivery:
                     self.command('get ' + self.remote(name, folder) + ' ' + smb_quote(check))
                     if sha256_file(check) != checksum:
                         raise ExportError("Published SMB file checksum mismatch; retry delivery")
-                    pending.discard((remote_name, folder))
+
                 log.info("Windows delivery completed: %d reports; remote checksums verified", len(reports))
             finally:
                 for remote_name, folder in pending:
@@ -858,14 +868,23 @@ def main():
             return 0
         output = Path(args.output)
         output.mkdir(parents=True, exist_ok=True)
-        with (output / ".export.lock").open("a") as lock:
+        with (output / ".export.lock").open("a") as lock, (output / ".download.lock").open("a") as download:
+            # One full export may wait for delivery, but never queue a second download.
+            if not (args.deliver_only or args.deliver_pending):
+                try:
+                    fcntl.flock(download, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ExportError("Another export is running") from None
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if args.deliver_pending:
                     log.info("Export is running; pending delivery deferred")
                     return 0
-                raise ExportError("Another export is running") from None
+                if args.deliver_only:
+                    raise ExportError("Another export is running") from None
+                log.info("Waiting for the previous operation to release the export lock")
+                fcntl.flock(lock, fcntl.LOCK_EX)
             if args.deliver_pending:
                 if not (output/'current/manifest.json').exists():
                     log.info("No completed snapshot to deliver")

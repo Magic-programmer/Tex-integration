@@ -273,3 +273,21 @@ def test_keyset_can_read_beyond_50000_records():
     assert len(list(api.records("task/tasks/list"))) == 50100
     assert len(session.calls) == 501
     assert all("page" not in call["params"] for _, call in session.calls)
+
+
+def test_keyset_rejects_early_end_against_probe_total():
+    api, _, _ = client([page(1, [{"id": 3}, {"id": 2}], 3),
+                        keyset([{"id": 1}, {"id": 3}])])
+    api.stable_ids = True
+    api.keyset_paths = {"task/tasks/list"}
+    with pytest.raises(ExportError, match="expected 3, received 2"):
+        list(api.records("task/tasks/list", {"order_by[asc][]": "id"}))
+
+
+def test_interrupted_response_retries_same_cursor():
+    api, session, _ = client([keyset([{"id": 1}], True, "next"),
+                              requests.exceptions.ChunkedEncodingError(),
+                              keyset([{"id": 2}])])
+    api.keyset_paths = {"task/tasks/list"}
+    assert len(list(api.records("task/tasks/list"))) == 2
+    assert session.calls[1][1]["params"] == session.calls[2][1]["params"]

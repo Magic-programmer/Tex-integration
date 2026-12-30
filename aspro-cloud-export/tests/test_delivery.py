@@ -241,3 +241,75 @@ def test_failed_rename_with_identical_destination_cleans_staging(setup_delivery)
     fake.fail_rename = True
     delivery.deliver(output, reports)
     assert fake.files == original
+
+
+def test_freshness_verifies_windows_files_and_manifest(setup_delivery):
+    from export_aspro import check_freshness, record_delivery
+    delivery, fake, output, reports, _ = setup_delivery
+    config = {"delivery": {}}
+    delivery.deliver(output, reports)
+    record_delivery(config, output)
+    fake.commands.clear()
+    check_freshness(config, output, delivery, reports)
+    assert all(call[-1].startswith("get ") for call in fake.commands)
+    for path in fake.files:
+        original = fake.files[path]
+        fake.files[path] = b"{}"
+        with pytest.raises(ExportError, match="Windows"):
+            check_freshness(config, output, delivery, reports)
+        fake.files[path] = original
+
+
+def test_today_receipt_for_yesterday_snapshot_is_stale(setup_delivery):
+    import os
+    from export_aspro import check_freshness, record_delivery
+    delivery, fake, output, reports, _ = setup_delivery
+    os.utime(output / "current/manifest.json", (100, 100))
+    record_delivery({}, output)
+    with pytest.raises(ExportError, match="No fresh"):
+        check_freshness({}, output, delivery, reports)
+    assert not fake.commands
+
+
+def test_identical_new_generation_needs_own_receipt(setup_delivery):
+    from export_aspro import record_delivery, delivery_completed
+    _, _, output, reports, _ = setup_delivery
+    record_delivery({}, output)
+    snapshot = Snapshot(output)
+    for report in reports:
+        write_csv(snapshot.stage / report["filename"], ["ID"], [["123"]])
+    snapshot.commit([(report["filename"], ["ID"], 1) for report in reports])
+    assert not delivery_completed({}, output)
+
+
+def test_next_delivery_replaces_staging_left_by_crash(setup_delivery):
+    delivery, fake, output, reports, _ = setup_delivery
+    delivery.deliver(output, reports)
+    for command in fake.commands:
+        if command[-1].startswith("put "):
+            fake.files[shlex.split(command[-1])[2]] = b"unfinished"
+    delivery.deliver(output, reports)
+    assert len(fake.files) == 3
+    assert not any(name.endswith(".tmp") for name in fake.files)
+
+
+def test_previous_version_receipt_remains_valid_until_new_generation(setup_delivery):
+    from export_aspro import delivery_completed, delivery_signature, record_delivery
+    _, _, output, _, _ = setup_delivery
+    record_delivery({}, output)
+    marker = output / ".delivery-completed.json"
+    state = json.loads(marker.read_text())
+    state["signature"] = delivery_signature({}, output, legacy=True)
+    marker.write_text(json.dumps(state))
+    assert delivery_completed({}, output)
+    state["completed_utc"] = "2001-01-01T00:00:00+00:00"
+    marker.write_text(json.dumps(state))
+    assert not delivery_completed({}, output)
+
+
+def test_freshness_requires_a_delivery_receipt(setup_delivery):
+    from export_aspro import check_freshness
+    delivery, fake, output, reports, _ = setup_delivery
+    with pytest.raises(ExportError, match="Delivery receipt missing"):
+        check_freshness({}, output, delivery, reports)
+    assert not fake.commands

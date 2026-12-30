@@ -56,3 +56,28 @@ def test_gpu_alignment_requires_count_and_anchor_matches():
     reference[1]['Адрес установки '] = 'Changed address'
     with pytest.raises(ExportError):
         module.align_gpu_rows(records, reference)
+
+
+def test_resume_keyset_uses_saved_cursor_without_numbered_pages(tmp_path):
+    class Source:
+        keyset_paths = {"task/tasks/list"}
+        stable_ids = False
+        base_url = "https://example.invalid"
+        calls = []
+
+        def get(self, path, params):
+            assert params["pagination"] == "keyset" and "page" not in params
+            self.calls.append(params.get("cursor"))
+            if len(self.calls) == 2:
+                raise ExportError("interruption")
+            if "cursor" in params:
+                return {"items": [{"id": 2}], "has_more": False}
+            return {"items": [{"id": 1}], "has_more": True, "next_cursor": "next"}
+
+    source = Source()
+    args = (source, tmp_path, "tasks", "task/tasks/list", {})
+    with pytest.raises(ExportError, match="interruption"):
+        module.download(*args)
+    assert not (tmp_path / "tasks.json").exists()
+    assert module.download(*args) == [{"id": 1}, {"id": 2}]
+    assert source.calls == [None, "next", "next"]

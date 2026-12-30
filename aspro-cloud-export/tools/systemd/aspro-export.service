@@ -4,6 +4,6 @@ Description=Daily Aspro.Cloud CSV export
 [Service]
 Type=oneshot
 WorkingDirectory=%h/aspro-cloud-export
-ExecStart=%h/aspro-cloud-export/.venv/bin/python %h/aspro-cloud-export/export_aspro.py
+ExecStart=%h/aspro-cloud-export/.venv/bin/python %h/aspro-cloud-export/export_aspro.py --retry-export
 UMask=0077
-TimeoutStartSec=2h
+TimeoutStartSec=3h

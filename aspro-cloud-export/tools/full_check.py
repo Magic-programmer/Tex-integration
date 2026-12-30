@@ -29,48 +29,49 @@ def save(path, value):
     temporary.replace(path)
 
 
+class CachedReader(ApiClient):
+    """Reuse the exporter's pagination checks and cache only private responses."""
+
+    def __init__(self, client, directory):
+        self.client = client
+        self.directory = directory
+        self.keyset_paths = getattr(client, "keyset_paths", ())
+        self.stable_ids = getattr(client, "stable_ids", False)
+        self.index = 0
+
+    def get(self, path, params):
+        self.index += 1
+        target = self.directory / f"{self.index:06d}.json"
+        if target.exists():
+            cached = json.loads(target.read_text())
+            if not self.keyset_paths:
+                return cached  # Existing numbered caches.
+            if cached.get("params") != params:
+                raise ExportError("Cache cursor differs; use a new cache directory")
+            return cached["result"]
+        result = self.client.get(path, params)
+        save(target, {"params": params, "result": result} if self.keyset_paths else result)
+        return result
+
+
 def download(client, cache, name, path, params):
     directory = cache / name
     directory.mkdir(parents=True, exist_ok=True)
-    query = {'path': path, 'params': params}
-    metadata = directory / 'query.json'
+    reader = CachedReader(client, directory)
+    query = {"path": path, "params": params}
+    if reader.keyset_paths:
+        query.update(keyset=path in reader.keyset_paths, stable_ids=reader.stable_ids,
+                     origin=client.base_url)
+    metadata = directory / "query.json"
     if metadata.exists() and json.loads(metadata.read_text()) != query:
-        raise ExportError('Cache query differs; use a new cache directory')
+        raise ExportError("Cache query differs; use a new cache directory")
     save(metadata, query)
-    rows, seen, page, expected = [], set(), 1, None
-    while True:
-        target = directory / f'{page:06d}.json'
-        if target.exists():
-            result = json.loads(target.read_text())
-        else:
-            result = client.get(path, {**params, 'limit': 100, 'page': page})
-        items, total = result.get('items'), result.get('total_result')
-        if total is None and path == 'core/user/list':
-            total = result.get('total')
-        if (not isinstance(items, list) or type(total) is not int or total < 0 or
-                result.get('page') != page or result.get('count') != len(items) or len(items) > 100):
-            raise ExportError('Invalid cached/downloaded page metadata')
-        if expected is None:
-            expected = total
-        if expected != total:
-            raise ExportError('Dataset count changed; use a new cache for this dataset')
-        for row in items:
-            identifier = str(row.get('id'))
-            if identifier == 'None' or identifier in seen:
-                raise ExportError('Missing or duplicate ID in snapshot')
-            seen.add(identifier)
-        rows.extend(items)
-        if len(rows) > total or (not items and len(rows) < total):
-            raise ExportError('Incomplete page sequence')
-        if not target.exists():
-            save(target, result)
-        if page == 1 or page % 50 == 0 or len(rows) == total:
-            print(f'{name}: {len(rows)}/{total}', flush=True)
-        if len(rows) == total:
-            save(cache / f'{name}.json', rows)
-            save(directory / 'complete.json', {'rows': len(rows), 'completed_utc': datetime.now(timezone.utc).isoformat()})
-            return rows
-        page += 1
+    rows = list(reader.records(path, params))
+    save(cache / f"{name}.json", rows)
+    save(directory / "complete.json", {"rows": len(rows),
+         "completed_utc": datetime.now(timezone.utc).isoformat()})
+    print(f"{name}: {len(rows)}", flush=True)
+    return rows
 
 
 def references(examples):
@@ -219,7 +220,9 @@ def main():
         if not key:
             key = (Path.home()/'.config/aspro-export/api-key').read_text().strip()
         os.environ['ASPRO_API_KEY'] = key
-        client = ApiClient(os.environ.get('ASPRO_BASE_URL', 'https://gktex.aspro.cloud'), key, interval=args.interval)
+        client = ApiClient(os.environ.get('ASPRO_BASE_URL', 'https://gktex.aspro.cloud'), key,
+                           interval=args.interval, stable_ids=True,
+                           keyset_paths=config.get("keyset_paths", []))
         try:
             for report in config['reports']:
                 if report['name'] in REPORTS:

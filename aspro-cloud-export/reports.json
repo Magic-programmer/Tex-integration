@@ -13,8 +13,8 @@
     "loss_reasons": {"path": "crm/loss_reason/list", "label": "name", "params": {"order_by[asc][]": "id"}},
     "projects": {"path": "st/projects/list", "label": "name", "get_path": "st/projects/get/{id}", "params": {"order_by[asc][]": "id"}},
     "emails": {"path": "crm/emails/list", "label": "email", "key": "account_id", "many": true, "separator": ", ", "params": {"order_by[asc][]": "id"}, "unique": true, "clean_email_list": true},
-    "companies": {"path": "crm/account/list", "get_path": "crm/account/get/{id}", "label": "name", "params": {"order_by[asc][]": "id", "filter[type]": "1"}},
-    "leads": {"path": "crm/lead/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "crm/lead/get/{id}"}
+    "companies": {"from_report": "Контрагенты", "path": "crm/account/list", "get_path": "crm/account/get/{id}", "label": "name", "params": {"order_by[asc][]": "id", "filter[type]": "1"}},
+    "leads": {"from_report": "Сделки", "path": "crm/lead/list", "label": "name", "params": {"order_by[asc][]": "id"}, "get_path": "crm/lead/get/{id}"}
   },
   "reports": [
     {

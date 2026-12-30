@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
@@ -29,6 +30,10 @@ log = logging.getLogger("aspro_export")
 
 class ExportError(Exception):
     """Only sanitized diagnostics may be included in this exception."""
+
+
+class TemporaryExportError(ExportError):
+    """Retry a full read after exhausted request retries or concurrent data changes."""
 
 
 class ApiApplicationError(ExportError):
@@ -127,7 +132,7 @@ class ApiClient:
                 transient = response.status_code in (429, 500, 502, 503, 504)
             if transient:
                 if attempt + 1 == self.attempts:
-                    raise ExportError("Temporary API failure; retry limit reached")
+                    raise TemporaryExportError("Temporary API failure; retry limit reached")
                 log.warning("Temporary API failure; retry %d/%d", attempt + 1, self.attempts)
                 self.sleep(self._retry_delay(response, attempt))
                 continue
@@ -200,7 +205,7 @@ class ApiClient:
             if expected is None:
                 expected = total
             if total != expected:
-                raise ExportError("Record count changed during export; rerun required")
+                raise TemporaryExportError("Record count changed during export; rerun required")
             if len(items) > 100:
                 raise ExportError("API exceeded requested page size")
             for item in items:
@@ -262,7 +267,7 @@ class ApiClient:
             # Only the initial boundary probe supplies a total in keyset mode.
             if expected is not None and (len(seen_ids) > expected or
                                          (not more and len(seen_ids) != expected)):
-                raise ExportError(f"Incomplete keyset export for {path}: "
+                raise TemporaryExportError(f"Incomplete keyset export for {path}: "
                                   f"expected {expected}, received {len(seen_ids)}")
             batch += 1
             if batch == 1 or batch % 25 == 0 or not more:
@@ -291,6 +296,8 @@ class LookupTable(dict):
         super().__init__(values)
         self.client, self.spec = client, spec
         self.fallback_labels = {}
+        self.unresolved = set()
+        self.historical_ids = set()
 
     def __getitem__(self, identifier):
         value = self.get(identifier)
@@ -320,12 +327,14 @@ class LookupTable(dict):
         return self._original_id(identifier)
 
     def _historical_label(self, identifier):
+        self.historical_ids.add(identifier)
         value = self.fallback_labels[identifier]
         self[identifier] = value
         log.warning('Historical related label used after live lookup was unavailable (value omitted)')
         return value
 
     def _original_id(self, identifier):
+        self.unresolved.add(identifier)
         self[identifier] = identifier
         log.warning("Related record name unavailable; original ID retained (value omitted)")
         return identifier
@@ -606,13 +615,70 @@ def load_live_options(config, reports, client):
     return labels
 
 
+def shared_lookups(config, reports):
+    """Use a report as a dictionary only when it precedes every consumer."""
+    sources = {}
+    for index, report in enumerate(reports):
+        for name, spec in config["lookups"].items():
+            if spec.get("from_report") != report["name"] or spec["path"] != report["path"]:
+                continue
+            if spec.get("many") or spec.get("key", "id") != "id":
+                continue
+            params = dict(report.get("params", {}))
+            if report["path"] == "crm/lead/list" and params.get("customfields") == 1:
+                params.pop("customfields", None)
+            if params != spec.get("params", {}):
+                continue
+            if any(c.get("lookup") == name for r in reports[:index + 1] for c in r["columns"]):
+                continue
+            sources[name] = report["name"]
+    return sources
+
+
+def collect_labels(items, table):
+    for item in items:
+        identifier = str(item["id"])
+        label = table.spec["label"]
+        if label not in item or identifier in table:
+            raise ExportError("Invalid shared lookup record")
+        table[identifier] = item[label]
+        yield item
+
+
+def previous_labels(output, origin):
+    path = Path(output) / "current" / ".labels.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("origin") != origin:
+            return {}
+        tables = data["tables"]
+        for table in tables.values():
+            if any(not isinstance(value, str) for value in table.values()):
+                raise ValueError
+        return tables
+    except (OSError, ValueError, AttributeError, KeyError):
+        log.warning("Ignoring unreadable automatic label cache")
+        return {}
+
+
 def run(config, reports, output, client):
     needed = {c["lookup"] for r in reports for c in r["columns"] if "lookup" in c}
-    lookups = {'field_options': load_live_options(config, reports, client)}
+    shared = shared_lookups(config, reports)
+    origin = getattr(client, "base_url", config.get("base_url"))
+    history = previous_labels(output, origin)
+    options = load_live_options(config, reports, client)
+    for field, labels in options.items():
+        history.setdefault("options/" + field, {}).update(
+            {key: value for key, value in labels.items() if value.strip()})
+    lookups = {"field_options": {k.split("/", 1)[1]: v for k, v in history.items()
+                                 if k.startswith("options/")}}
     for name in sorted(needed):
         spec = config["lookups"][name]
         table = {}
-        for item in client.records(spec["path"], spec.get("params")):
+        items = () if name in shared else client.records(spec["path"], spec.get("params"))
+        for item in items:
             key_field = spec.get("key", "id")
             if spec["label"] not in item or key_field not in item:
                 raise ExportError("Lookup label field missing: " + name)
@@ -628,6 +694,7 @@ def run(config, reports, output, client):
                 table[identifier] = join_labels(values, spec)
         lookups[name] = LookupTable(table, client, spec)
         if not spec.get("many"):
+            lookups[name].fallback_labels.update(history.get(name, {}))
             label_name = {"users": "user", "accounts": "account", "companies": "account"}.get(name, name)
             default = Path.home() / ".config/aspro-export" / f"{label_name}-labels.json"
             labels = Path(os.environ.get(f"ASPRO_{label_name.upper()}_LABELS_FILE", default))
@@ -637,13 +704,17 @@ def run(config, reports, output, client):
                         not k.isdigit() or not isinstance(v, str) for k, v in supplemental.items()):
                     raise ExportError("Invalid supplemental labels for " + name)
                 lookups[name].fallback_labels.update(supplemental)
-        log.info("Lookup %s loaded: %d records", name, len(table))
+        if name not in shared:
+            log.info("Lookup %s loaded: %d records", name, len(table))
     snapshot = Snapshot(output)
     try:
         completed = []
         for report in reports:
             columns = report["columns"]
             items = client.records(report["path"], report.get("params"))
+            for name in needed:
+                if shared.get(name) == report["name"]:
+                    items = collect_labels(items, lookups[name])
             if report.get("row_filters"):
                 source = items
                 filters = report["row_filters"]
@@ -660,6 +731,18 @@ def run(config, reports, output, client):
             completed.append((report["filename"], [c["header"] for c in columns], count,
                               report.get("delimiter", ",")))
             log.info("Report %s validated: %d records", report["name"], count)
+        for name in sorted(needed):
+            table = lookups[name]
+            if table.spec.get("many"):
+                continue
+            history.setdefault(name, {}).update({
+                key: label for key, label in table.items()
+                if key not in table.unresolved and key not in table.historical_ids
+                and isinstance(label, str) and label.strip()
+            })
+            log.info("Lookup %s: %d historical, %d unresolved", name,
+                     len(table.historical_ids), len(table.unresolved))
+        write_private_json(snapshot.stage / ".labels.json", {"origin": origin, "tables": history})
         snapshot.commit(completed)
         log.info("Snapshot published locally")
     finally:
@@ -724,7 +807,7 @@ class SmbDelivery:
                 self.sleep(2 ** attempt)
         raise ExportError("SMB " + operation + " failed (" + reason + "); destination may contain the previous or mixed generations; retry delivery")
 
-    def deliver(self, output, reports):
+    def local_files(self, output, reports):
         info = self.credentials.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o777 != 0o600:
             raise ExportError("SMB credentials must be owned by this user with permissions 600")
@@ -747,14 +830,35 @@ class SmbDelivery:
             if sha256_file(path) != entry['sha256']:
                 raise ExportError("Local delivery checksum mismatch")
             files.append((name, path, entry['sha256'], self.subdirectories.get(name, '')))
-        token = uuid.uuid4().hex
+        return files
+
+    def remote_manifest(self, root):
+        entries = json.loads((root / "manifest.json").read_text())["reports"]
+        result = []
+        for entry in entries:
+            name = entry["file"]
+            folder = self.subdirectories.get(name)
+            result.append({**entry, "file": f"{folder}/{name}" if folder else name})
+        return {"reports": result}
+
+    def deliver(self, output, reports):
+        files = self.local_files(output, reports)
+        # Reuse this installation's staging names after a crash. A new put rewrites
+        # each interrupted upload before the verified files are renamed.
+        token_path = Path(output) / ".smb-staging.json"
+        if not token_path.exists():
+            write_private_json(token_path, {"token": uuid.uuid4().hex})
+        token = json.loads(token_path.read_text())["token"]
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
+            raise ExportError("Invalid SMB staging token")
         staged = []
         pending = set()
         with tempfile.TemporaryDirectory(prefix='.smb-check-', dir=output) as temporary:
             check = Path(temporary)/'download'
             delivery_manifest = Path(temporary)/'manifest.json'
-            remote_entries = [{**entry, 'file': (self.subdirectories[entry['file']] + '/' if self.subdirectories.get(entry['file']) else '') + entry['file']} for entry in entries]
-            delivery_manifest.write_text(json.dumps({'reports': remote_entries}, ensure_ascii=False, indent=2), encoding='utf-8')
+            remote_manifest = self.remote_manifest(Path(output) / "current")
+            delivery_manifest.write_text(json.dumps(remote_manifest, ensure_ascii=False, indent=2),
+                                         encoding="utf-8")
             files.append(('manifest.json', delivery_manifest, sha256_file(delivery_manifest), ''))
             try:
                 for name, path, checksum, folder in files:
@@ -787,25 +891,35 @@ class SmbDelivery:
                         pass  # Already renamed, or unavailable; never delete final files.
 
 
-def delivery_signature(config, output):
+def delivery_signature(config, output, *, legacy=False):
     value = {'manifest': sha256_file(Path(output)/'current/manifest.json'),
              'destination': config.get('delivery')}
+    if not legacy:
+        value["generation"] = (Path(output) / "current").resolve().name
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def delivery_completed(config, output):
     try:
         state = json.loads((Path(output)/'.delivery-completed.json').read_text())
-        return state.get('signature') == delivery_signature(config, output)
-    except (OSError, ValueError, TypeError, AttributeError):
+        if state.get("signature") == delivery_signature(config, output):
+            return True
+        # A pre-upgrade receipt is valid only for a manifest predating delivery.
+        delivered = datetime.fromisoformat(state["completed_utc"])
+        return (state.get("signature") == delivery_signature(config, output, legacy=True)
+                and delivered.timestamp() >= (Path(output) / "current/manifest.json").stat().st_mtime)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return False
 
 
 def record_delivery(config, output):
     state = {'signature': delivery_signature(config, output),
              'completed_utc': datetime.now(timezone.utc).isoformat()}
-    target = Path(output)/'.delivery-completed.json'
-    temporary = target.with_name('.delivery-' + uuid.uuid4().hex + '.tmp')
+    write_private_json(Path(output) / ".delivery-completed.json", state)
+
+
+def write_private_json(target, state):
+    temporary = target.with_name(".state-" + uuid.uuid4().hex + ".tmp")
     try:
         with temporary.open('x', encoding='utf-8') as handle:
             os.chmod(temporary, 0o600)
@@ -813,7 +927,7 @@ def record_delivery(config, output):
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
-        fsync_directory(output)
+        fsync_directory(target.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -830,15 +944,126 @@ def api_key():
     return os.environ["ASPRO_API_KEY"]
 
 
+def clean_interrupted_work(output):
+    # Caller holds the export lock. Never follow links or touch published generations.
+    for directory, pattern in ((output / "generations", ".pending-*"), (output, ".smb-check-*")):
+        for path in directory.glob(pattern):
+            if path.is_dir() and not path.is_symlink() and re.fullmatch(
+                    r"\.(pending|smb-check)-[a-z0-9_]{8}", path.name):
+                shutil.rmtree(path)
+                log.warning("Removed interrupted staging directory")
+    for pattern in (".current-*", ".state-*.tmp", ".delivery-*.tmp"):
+        for path in output.glob(pattern):
+            if re.fullmatch(r"\.current-[a-f0-9]{32}|\.(state|delivery)-[a-f0-9]{32}\.tmp", path.name):
+                path.unlink(missing_ok=True)
+
+
+def check_freshness(config, output, delivery, reports):
+    now = datetime.now(ZoneInfo("Europe/Moscow"))
+    root = (output / "current").resolve()
+    manifest = root / "manifest.json"
+    if not manifest.is_file():
+        raise ExportError("No complete local snapshot available")
+    generated = datetime.fromtimestamp(manifest.stat().st_mtime, now.tzinfo)
+    try:
+        state = json.loads((output / ".delivery-completed.json").read_text())
+        delivered = datetime.fromisoformat(state["completed_utc"])
+        if delivered.tzinfo is None:
+            raise ValueError
+        delivered = delivered.astimezone(now.tzinfo)
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ExportError("Delivery receipt missing or invalid") from None
+    log.info("Snapshot generated %s, last delivery %s (%.1f hours ago)",
+             generated.isoformat(), delivered.isoformat(), (now - delivered).total_seconds() / 3600)
+    if generated.date() != now.date() or not generated <= delivered <= now:
+        raise ExportError("No fresh snapshot delivered today")
+    if not delivery_completed(config, output):
+        raise ExportError("Delivery receipt does not match the current snapshot")
+    files = delivery.local_files(output, reports)
+    with tempfile.TemporaryDirectory(prefix=".smb-check-", dir=output) as temporary:
+        target = Path(temporary) / "download"
+        for name, _, checksum, folder in files:
+            try:
+                delivery.command("get " + delivery.remote(name, folder) + " " + smb_quote(target))
+            except ExportError as error:
+                raise ExportError(f"Windows verification failed for {name}: {error}") from None
+            if sha256_file(target) != checksum:
+                raise ExportError("Windows checksum mismatch: " + name)
+            target.unlink()
+        delivery.command("get " + delivery.remote("manifest.json") + " " + smb_quote(target))
+        try:
+            remote = json.loads(target.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ExportError("Invalid Windows manifest") from None
+        if remote != delivery.remote_manifest(root):
+            raise ExportError("Windows manifest mismatch")
+    log.info("Freshness verified: %d Windows reports", len(files))
+
+
+def download_reports(config, reports, output, lock, retry):
+    delays = (300, 900) if retry else ()
+    for attempt in range(len(delays) + 1):
+        client = ApiClient(os.environ.get("ASPRO_BASE_URL", config.get("base_url", "")),
+                           api_key(), interval=float(os.environ.get("ASPRO_REQUEST_INTERVAL", "1.1")),
+                           stable_ids=True, keyset_paths=config.get("keyset_paths", []))
+        try:
+            run(config, reports, output, client)
+            return
+        except TemporaryExportError as error:
+            if attempt == len(delays):
+                raise
+            log.warning("%s. Full download retry in %d seconds", error, delays[attempt])
+        finally:
+            client.session.close()
+        # Allow delivery-only retries during the pause. The download lock stays held.
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        time.sleep(delays[attempt])
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def summarize(output, action, result, started, phase):
+    summary = {"utc": datetime.now(timezone.utc).isoformat(), "action": action,
+               "result": result, "phase": phase, "seconds": round(time.monotonic() - started, 1)}
+    try:
+        if result in ("success", "verified"):
+            manifest = json.loads((output / "current/manifest.json").read_text())
+            summary["rows"] = {entry["file"]: entry["rows"] for entry in manifest["reports"]}
+        line = json.dumps(summary, ensure_ascii=False)
+        log.info("Summary %s", line)
+        if output.is_dir() and result not in ("idle", "deferred"):
+            with (output / ".summary.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                handler = RotatingFileHandler(output / "runs.jsonl", maxBytes=1048576,
+                                              backupCount=2, encoding="utf-8")
+                try:
+                    handler.emit(logging.LogRecord("summary", logging.INFO, "", 0, line, (), None))
+                finally:
+                    handler.close()
+    except (OSError, ValueError, TypeError, KeyError):
+        log.warning("Could not write run summary")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read-only Aspro.Cloud CSV export")
     parser.add_argument("--config", default=str(Path(__file__).with_name("reports.json")))
     parser.add_argument("--output", default=str(Path.home()/".local/state/aspro-export/exported"))
     parser.add_argument("--report", action="append", help="Select a report by configuration name")
-    parser.add_argument("--check-config", action="store_true")
-    parser.add_argument("--deliver-only", action="store_true", help="Deliver the existing complete snapshot without API requests")
-    parser.add_argument("--deliver-pending", action="store_true", help="Retry only a snapshot not yet delivered; never access API")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check-freshness", action="store_true")
+    modes.add_argument("--retry-export", action="store_true", help="Retry transient failures after 5 and 15 minutes")
+    modes.add_argument("--check-config", action="store_true")
+    modes.add_argument("--deliver-only", action="store_true", help="Deliver the existing complete snapshot without API requests")
+    modes.add_argument("--deliver-pending", action="store_true", help="Retry only a snapshot not yet delivered; never access API")
     args = parser.parse_args()
+    action = "export"
+    if args.check_freshness:
+        action = "freshness"
+    if args.deliver_only or args.deliver_pending:
+        action = "delivery"
+    output = Path(args.output)
+    phase = "configuration"
+    started = time.monotonic()
+    outcome = "failed"
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # Do not allow HTTP-library debug logs to reveal query-string credentials.
@@ -849,16 +1074,16 @@ def main():
         delivery = SmbDelivery(config['delivery']) if config.get('delivery') else None
         if delivery and args.report:
             raise ExportError("Select individual reports only with a configuration without Windows delivery")
-        if (args.deliver_only or args.deliver_pending) and not delivery:
+        if action != "export" and not delivery:
             raise ExportError("Windows delivery is not configured")
         if args.check_config:
             log.info("Configuration valid: %d reports", len(reports))
             return 0
-        output = Path(args.output)
+        phase = "lock"
         output.mkdir(parents=True, exist_ok=True)
         with (output / ".export.lock").open("a") as lock, (output / ".download.lock").open("a") as download:
             # One full export may wait for delivery, but never queue a second download.
-            if not (args.deliver_only or args.deliver_pending):
+            if action == "export":
                 try:
                     fcntl.flock(download, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -867,41 +1092,50 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if args.deliver_pending:
+                    outcome = "deferred"
                     log.info("Export is running; pending delivery deferred")
                     return 0
                 if args.deliver_only:
                     raise ExportError("Another export is running") from None
                 log.info("Waiting for the previous operation to release the export lock")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            clean_interrupted_work(output)
+            if args.check_freshness:
+                phase = "verification"
+                check_freshness(config, output, delivery, reports)
+                outcome = "verified"
+                return 0
             if args.deliver_pending:
+                outcome = "idle"
                 if not (output/'current/manifest.json').exists():
                     log.info("No completed snapshot to deliver")
                     return 0
                 if delivery_completed(config, output):
                     log.info("Current snapshot was already delivered")
                     return 0
-            if not (args.deliver_only or args.deliver_pending):
-                client = ApiClient(os.environ.get("ASPRO_BASE_URL", config.get("base_url", "")),
-                                   api_key(),
-                                   interval=float(os.environ.get("ASPRO_REQUEST_INTERVAL", "1.1")),
-                                   stable_ids=True,
-                                   keyset_paths=config.get("keyset_paths", []))
-                try:
-                    run(config, reports, output, client)
-                finally:
-                    client.session.close()
+            if action == "export":
+                phase = "download"
+                download_reports(config, reports, output, lock, args.retry_export)
+            outcome = "failed"
             if delivery:
+                phase = "delivery"
                 delivery.deliver(output, reports)
                 record_delivery(config, output)
             else:
                 log.info("Windows delivery is not configured")
+            outcome = "success"
         return 0
     except ExportError as error:
         log.error("%s", error)
         return 1
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, csv.Error):
         log.error("Invalid configuration or local file operation failed; sensitive details suppressed")
         return 1
+
+    finally:
+        if not args.check_config:
+            summarize(output, action, outcome, started, phase)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

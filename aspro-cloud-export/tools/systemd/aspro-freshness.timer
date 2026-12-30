@@ -1,0 +1,12 @@
+[Unit]
+Description=Aspro.Cloud freshness check at 09:00 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Europe/Moscow
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=true
+Unit=aspro-freshness.service
+
+[Install]
+WantedBy=timers.target
